@@ -16,6 +16,8 @@
   h1 { font-size:1.15rem; margin:4px 0; }
   label { display:grid; gap:4px; font-size:.85rem; color:var(--dim); }
   input[type=text], input[type=file] { width:100%; padding:10px; border-radius:8px; border:1px solid var(--line); background:#0d1013; color:var(--text); font-size:1rem; }
+  textarea { width:100%; padding:10px; border-radius:8px; border:1px solid var(--line); background:#0d1013; color:var(--text); font:.85rem/1.35 ui-monospace, Consolas, monospace; resize:vertical; }
+  #paste { justify-self:start; padding:8px 12px; border-radius:8px; border:1px solid var(--line); background:var(--panel); color:var(--text); font-size:.9rem; }
   button { font:inherit; cursor:pointer; }
   #resume { padding:12px 16px; border-radius:8px; border:1px solid var(--accent); background:transparent; color:var(--accent); font-weight:600; }
   #go { padding:12px 16px; border-radius:8px; border:0; background:var(--accent); color:#1a1a1a; font-weight:600; }
@@ -61,16 +63,20 @@
   <label>YouTube link
     <input type="text" id="url" placeholder="https://youtu.be/..." inputmode="url" autocomplete="off">
   </label>
-  <label>Subtitle file (.srt or .vtt)
+  <label>Subtitles: choose a file (.srt or .vtt)
     <input type="file" id="file" accept=".srt,.vtt,.txt,text/plain,text/vtt,application/x-subrip">
   </label>
+  <label>or paste the subtitle text
+    <textarea id="text" rows="4" placeholder="1&#10;00:00:00,000 --> 00:00:03,000&#10;First line..." spellcheck="false" autocomplete="off"></textarea>
+  </label>
+  <button id="paste" type="button">Paste from clipboard</button>
   <button id="go">Play with subtitles</button>
   <button id="resume" hidden>&#9654; Back to the video</button>
   <div id="msg"></div>
 </div>
 
 <div id="stage" hidden>
-  <div class="video"><div id="player"></div></div>
+  <div class="video" id="video"></div>
   <div id="now"></div>
   <div id="tools">
     <button id="back" title="Back to the form" aria-label="Back to the form"><span class="ico">&#8592;</span><span class="txt">&#8592; Back</span></button>
@@ -92,21 +98,61 @@ function parseTime(s) {
 }
 
 function parseSubs(text) {
-  const blocks = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split(/\n{2,}/);
+  const lines = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n");
   const cues = [];
-  for (const block of blocks) {
-    const lines = block.split("\n");
-    const i = lines.findIndex(l => l.includes("-->"));
-    if (i < 0) continue;
-    const parts = lines[i].split("-->");
-    const start = parseTime(parts[0]);
-    const end = parseTime((parts[1] || "").trim().split(/\s+/)[0] || "");
-    const body = lines.slice(i + 1).join("\n").replace(/<[^>]*>/g, "").replace(/\{\\[^}]*\}/g, "").trim();
-    if (isNaN(start) || isNaN(end) || !body) continue;
-    cues.push({ start, end, text: body });
+  let cur = null, skipping = false;
+  const close = () => {
+    if (!cur) return;
+    const b = cur.lines;
+    while (b.length && !b[b.length - 1].trim()) b.pop();
+    const body = b.join("\n").replace(/<[^>]*>/g, "").replace(/\{\\[^}]*\}/g, "").replace(/\n{2,}/g, "\n").trim();
+    if (body) cues.push({ start: cur.start, end: cur.end, text: body });
+    cur = null;
+  };
+  for (let n = 0; n < lines.length; n++) {
+    const line = lines[n];
+    if (line.includes("-->")) {
+      const parts = line.split("-->");
+      const start = parseTime(parts[0]);
+      const end = parseTime((parts[1] || "").trim().split(/\s+/)[0] || "");
+      if (!isNaN(start) && !isNaN(end)) {
+        if (cur) {
+          // the line just before a timing line is usually the next subtitle's number, not text
+          const b = cur.lines;
+          while (b.length && !b[b.length - 1].trim()) b.pop();
+          const last = b[b.length - 1];
+          if (last !== undefined && /^\d+$/.test(last.trim()) &&
+              (b.length < 2 || !b[b.length - 2].trim() || Number(last) === cues.length + 2)) b.pop();
+        }
+        close(); skipping = false;
+        cur = { start, end, lines: [] };
+        continue;
+      }
+    }
+    if (skipping) { if (!line.trim()) skipping = false; continue; }
+    if (/^NOTE\b/.test(line) && (n === 0 || !lines[n - 1].trim())) { skipping = true; continue; }
+    if (cur) cur.lines.push(line);
   }
+  close();
+  if (!cues.length) return parseTimedLines(lines);
   cues.sort((a, b) => a.start - b.start);
   return cues;
+}
+
+// plain transcript: one line per subtitle, each starting with its time, e.g. "[1:05] And what are these?"
+function parseTimedLines(lines) {
+  const cues = [];
+  for (const line of lines) {
+    const m = /^\s*[\[(]?((?:\d+:)?\d+:\d+(?:[.,]\d+)?)[\])]?\s*[-:|]?\s+(\S.*)$/.exec(line);
+    if (m) cues.push({ start: parseTime(m[1]), end: 0, text: m[2].trim() });
+    else if (cues.length && line.trim()) cues[cues.length - 1].text += "\n" + line.trim();
+  }
+  cues.sort((a, b) => a.start - b.start);
+  cues.forEach((c, i) => {
+    const next = i + 1 < cues.length ? cues[i + 1].start : Infinity;
+    c.end = Math.min(next, c.start + Math.max(2.5, c.text.length / 13 + 1.5));
+  });
+  return cues.filter(c => !isNaN(c.start) && c.end > c.start);
 }
 
 function ytId(input) {
@@ -164,6 +210,7 @@ if (typeof document !== "undefined") (function () {
   const $ = id => document.getElementById(id);
   let cues = [], rows = [], player = null, timer = null, lastIdx = -2, lastShown = -2;
   let videoId = null, namedShare = null, pushed = false, apiReady = null;
+  let onRow = null;    // the highlighted list row
   let holdUntil = 0;   // while the viewer is scrolling the list themselves, don't pull it back
   for (const ev of ["wheel", "touchstart", "touchmove", "pointerdown", "keydown"])
     $("list").addEventListener(ev, () => { holdUntil = Date.now() + 5000; }, { passive: true });
@@ -216,7 +263,7 @@ if (typeof document !== "undefined") (function () {
 
   function buildList() {
     const list = $("list");
-    list.textContent = "";
+    list.textContent = ""; onRow = null;
     rows = cues.map(c => {
       const row = document.createElement("div"); row.className = "cue";
       const t = document.createElement("span"); t.className = "t"; t.textContent = clock(c.start);
@@ -235,8 +282,9 @@ if (typeof document !== "undefined") (function () {
   }
 
   function tick() {
-    if (!player || typeof player.getCurrentTime !== "function") return;
-    const started = playerStarted();
+    const ready = !!player && typeof player.getCurrentTime === "function";
+    if (!ready && !startAt) return;
+    const started = ready && playerStarted();
     if (started) startAt = 0;
     const t = startAt || player.getCurrentTime();
     if (started && ++saveTick >= 10) { saveTick = 0; rememberTime(t); }
@@ -247,7 +295,8 @@ if (typeof document !== "undefined") (function () {
       lastShown = showing;
     }
     if (i !== lastIdx) {
-      if (lastIdx >= 0 && rows[lastIdx]) rows[lastIdx].classList.remove("on");
+      if (onRow) onRow.classList.remove("on");
+      onRow = i >= 0 ? rows[i] : null;
       if (i >= 0) {
         const list = $("list"), r = rows[i];
         r.classList.add("on");
@@ -257,6 +306,7 @@ if (typeof document !== "undefined") (function () {
     }
   }
 
+  let mountSeq = 0;
   async function start(id, subCues, opts) {
     cues = subCues; videoId = id; namedShare = (opts && opts.shareUrl) || null;
     pending = null; startAt = (opts && opts.at) || 0;
@@ -264,24 +314,34 @@ if (typeof document !== "undefined") (function () {
     lastIdx = -2; lastShown = -2;
     $("now").textContent = "";
     buildList();
-    await loadApi();
     $("setup").hidden = true; $("stage").hidden = false; markOpen(true);
     $("share").hidden = !namedShare && typeof CompressionStream === "undefined";
     if (opts && opts.push) { history.pushState({ playing: true }, ""); pushed = true; }
-    if (player && player.loadVideoById) player.cueVideoById({ videoId: id, startSeconds: startAt });
-    else {
-      // fs:0 because YouTube's own full screen would cover our subtitles; the page has its own button
-      const vars = { playsinline: 1, rel: 0, fs: 0, cc_load_policy: 0, iv_load_policy: 3 };
-      if (startAt >= 1) vars.start = Math.floor(startAt);
-      player = new YT.Player("player", {
-      videoId: id,
-      playerVars: vars,
-      events: { onReady: captionsOff, onApiChange: captionsOff,
-                onStateChange: e => { if (e.data === 1) captionsOff(); if (e.data === 0) rememberTime(0); } }
-      });
-    }
+
+    // The video frame goes on the page directly, so it shows at once and does not wait for
+    // YouTube's player API; the API is attached to the same frame afterwards for the timing.
+    try { if (player && player.destroy) player.destroy(); } catch {}
+    player = null;
+    const q = new URLSearchParams({ enablejsapi: 1, origin: location.origin, playsinline: 1, rel: 0,
+                                    fs: 0,   // YouTube's own full screen would cover our subtitles; the page has its own button
+                                    cc_load_policy: 0, iv_load_policy: 3 });
+    if (startAt >= 1) q.set("start", Math.floor(startAt));
+    const frame = document.createElement("iframe");
+    frame.id = "player"; frame.title = "YouTube video";
+    frame.allow = "autoplay; encrypted-media; picture-in-picture";
+    frame.referrerPolicy = "strict-origin-when-cross-origin";
+    frame.src = "https://www.youtube.com/embed/" + id + "?" + q;
+    $("video").replaceChildren(frame);
     clearInterval(timer);
     timer = setInterval(tick, 200);
+
+    const mine = ++mountSeq;
+    await loadApi();
+    if (mine !== mountSeq) return;   // another video was started meanwhile
+    player = new YT.Player(frame, {
+      events: { onReady: captionsOff, onApiChange: captionsOff,
+                onStateChange: e => { if (e.data === 1) captionsOff(); if (e.data === 0) rememberTime(0); } }
+    });
   }
 
   // Going to the form only pauses; the video and subtitles stay loaded so it can be resumed.
@@ -337,14 +397,19 @@ if (typeof document !== "undefined") (function () {
     setTimeout(() => { $("shareTxt").textContent = "Copy share link"; }, 2500);
   });
 
+  $("paste").addEventListener("click", async () => {
+    try { const t = await navigator.clipboard.readText(); if (t) $("text").value = t; }
+    catch { $("text").focus(); say("Long-press in the box and choose Paste."); }
+  });
+
   $("go").addEventListener("click", async () => {
     say("");
     const id = ytId($("url").value);
     if (!id) return say("That doesn't look like a YouTube link.");
-    const f = $("file").files[0];
-    if (!f) return say("Choose a subtitle file.");
-    const parsed = parseSubs(await f.text());
-    if (!parsed.length) return say("No subtitles found in that file.");
+    const f = $("file").files[0], typed = $("text").value;
+    if (!f && !typed.trim()) return say("Choose a subtitle file or paste the subtitle text.");
+    const parsed = parseSubs(f ? await f.text() : typed);
+    if (!parsed.length) return say("No subtitles found in that " + (f ? "file." : "text."));
     try { await start(id, parsed, { push: true }); } catch (e) { say(e.message); }
   });
 
@@ -352,6 +417,8 @@ if (typeof document !== "undefined") (function () {
   //   ?<video id>#s=<subtitles packed into the link>
   //   ?<video id>&sub=<name of a file in subs/, or the URL of a subtitle file>
   // (?v=<video id or YouTube link> works too)
+  loadApi().catch(() => {});   // fetch YouTube's player API early so it is ready by the time a video starts
+
   (async function fromLink() {
     const params = new URLSearchParams(location.search);
     const bare = /^\?([\w-]{11})(?:&|$)/.exec(location.search);
@@ -386,7 +453,7 @@ if (typeof document !== "undefined") (function () {
   })();
 })();
 
-if (typeof module !== "undefined") module.exports = { parseSubs, ytId, cueIndexAt, clock, parseTime, packCues, unpackCues };
+if (typeof module !== "undefined") module.exports = { parseSubs, ytId, cueIndexAt, clock, parseTime, parseTimedLines, packCues, unpackCues };
 </script>
 </body>
 </html>
