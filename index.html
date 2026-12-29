@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YouTube + your subtitles</title>
+<style>
+  :root { color-scheme: dark; --bg:#111417; --panel:#1b2026; --line:#2c343d; --text:#e8ecf0; --dim:#93a0ad; --accent:#ffd54a; }
+  * { box-sizing: border-box; }
+  html, body { height:100%; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  [hidden] { display:none !important; }
+
+  /* ---------- form ---------- */
+  #setup { max-width:560px; margin:0 auto; padding:16px 12px; display:grid; gap:12px; }
+  h1 { font-size:1.15rem; margin:4px 0; }
+  label { display:grid; gap:4px; font-size:.85rem; color:var(--dim); }
+  input[type=text], input[type=file] { width:100%; padding:10px; border-radius:8px; border:1px solid var(--line); background:#0d1013; color:var(--text); font-size:1rem; }
+  button { font:inherit; cursor:pointer; }
+  #resume { padding:12px 16px; border-radius:8px; border:1px solid var(--accent); background:transparent; color:var(--accent); font-weight:600; }
+  #go { padding:12px 16px; border-radius:8px; border:0; background:var(--accent); color:#1a1a1a; font-weight:600; }
+  #msg { color:#ff9a8a; font-size:.9rem; min-height:1.2em; }
+
+  /* ---------- player: portrait (text below the video) ---------- */
+  #stage { position:fixed; inset:0; background:#000; display:flex; flex-direction:column; }
+  .video { position:relative; flex:none; width:100%; aspect-ratio:16/9; background:#000; }
+  .video iframe, .video > div { position:absolute; inset:0; width:100%; height:100%; border:0; }
+  #now { display:none; white-space:pre-line; text-align:center; line-height:1.35; }  /* only used in landscape */
+  #tools { flex:none; display:flex; gap:8px; padding:8px; background:var(--bg); }
+  #tools button { padding:8px 12px; border-radius:8px; border:1px solid var(--line); background:var(--panel); color:var(--text); font-size:.9rem; }
+  #tools .ico { display:none; }
+  #list { flex:1; min-height:0; overflow-y:auto; scroll-behavior:smooth; background:var(--panel); border-top:1px solid var(--line); }
+  .cue { display:flex; gap:10px; padding:9px 10px; border-left:4px solid transparent; cursor:pointer; color:var(--dim); font-size:1.1rem; }
+  .cue .t { font-variant-numeric:tabular-nums; font-size:.8rem; flex:none; width:3.4em; padding-top:4px; }
+  .cue .x { white-space:pre-line; }
+  .cue.on { background:#33300f; border-left-color:var(--accent); }
+  .cue.on .x { color:#fff; font-weight:600; }
+
+  /* ---------- player: landscape (video fills the page, text over it) ---------- */
+  @media (orientation: landscape) {
+    .video { position:absolute; inset:0; aspect-ratio:auto; height:100%; }
+    #list { display:none; }
+    /* sits above YouTube's control bar and lets every click through to the player */
+    #now { position:absolute; left:50%; transform:translateX(-50%); bottom:max(72px, 12vh); width:max-content; max-width:80%;
+           min-height:0; display:block; padding:.15em .55em; border-radius:4px; pointer-events:none;
+           font-size:clamp(16px, 2.6vw, 34px); color:#fff; background:rgba(8,8,8,.75); }
+    #now:empty { display:none; }
+    /* small buttons on the left edge, away from YouTube's own controls */
+    #tools { position:absolute; left:6px; top:50%; transform:translateY(-50%); flex-direction:column; padding:0; background:none; opacity:.4; }
+    #tools:hover, #tools:focus-within { opacity:1; }
+    #tools button { width:36px; height:36px; padding:0; border-radius:50%; background:rgba(0,0,0,.6); border-color:rgba(255,255,255,.3); font-size:1.05rem; }
+    #tools .txt { display:none; }
+    #tools .ico { display:inline; }
+  }
+</style>
+</head>
+<body>
+
+<div id="setup">
+  <h1>YouTube + your subtitles</h1>
+  <label>YouTube link
+    <input type="text" id="url" placeholder="https://youtu.be/..." inputmode="url" autocomplete="off">
+  </label>
+  <label>Subtitle file (.srt or .vtt)
+    <input type="file" id="file" accept=".srt,.vtt,.txt,text/plain,text/vtt,application/x-subrip">
+  </label>
+  <button id="go">Play with subtitles</button>
+  <button id="resume" hidden>&#9654; Back to the video</button>
+  <div id="msg"></div>
+</div>
+
+<div id="stage" hidden>
+  <div class="video"><div id="player"></div></div>
+  <div id="now"></div>
+  <div id="tools">
+    <button id="back" title="Back to the form" aria-label="Back to the form"><span class="ico">&#8592;</span><span class="txt">&#8592; Back</span></button>
+    <button id="full" title="Full screen" aria-label="Full screen"><span class="ico">&#9974;</span><span class="txt">Full screen</span></button>
+    <button id="share" title="Copy share link" aria-label="Copy share link"><span class="ico">&#128279;</span><span class="txt" id="shareTxt">Copy share link</span></button>
+  </div>
+  <div id="list"></div>
+</div>
+
+<script>
+"use strict";
+
+// ---------- parsing ----------
+function parseTime(s) {
+  const m = /^(?:(\d+):)?(\d+):(\d+)(?:[.,](\d+))?$/.exec(s.trim());
+  if (!m) return NaN;
+  const frac = m[4] ? Number("0." + m[4]) : 0;
+  return (Number(m[1] || 0) * 3600) + Number(m[2]) * 60 + Number(m[3]) + frac;
+}
+
+function parseSubs(text) {
+  const blocks = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split(/\n{2,}/);
+  const cues = [];
+  for (const block of blocks) {
+    const lines = block.split("\n");
+    const i = lines.findIndex(l => l.includes("-->"));
+    if (i < 0) continue;
+    const parts = lines[i].split("-->");
+    const start = parseTime(parts[0]);
+    const end = parseTime((parts[1] || "").trim().split(/\s+/)[0] || "");
+    const body = lines.slice(i + 1).join("\n").replace(/<[^>]*>/g, "").replace(/\{\\[^}]*\}/g, "").trim();
+    if (isNaN(start) || isNaN(end) || !body) continue;
+    cues.push({ start, end, text: body });
+  }
+  cues.sort((a, b) => a.start - b.start);
+  return cues;
+}
+
+function ytId(input) {
+  const s = (input || "").trim();
+  if (/^[\w-]{11}$/.test(s)) return s;
+  let u;
+  try { u = new URL(/^https?:/i.test(s) ? s : "https://" + s); } catch { return null; }
+  const host = u.hostname.replace(/^(www\.|m\.|music\.)/, "");
+  let id = null;
+  if (host === "youtu.be") id = u.pathname.split("/")[1];
+  else if (host === "youtube.com" || host === "youtube-nocookie.com") {
+    if (u.pathname === "/watch") id = u.searchParams.get("v");
+    else { const m = /^\/(?:embed|shorts|live|v)\/([^/?#]+)/.exec(u.pathname); if (m) id = m[1]; }
+  }
+  return id && /^[\w-]{11}$/.test(id) ? id : null;
+}
+
+function clock(t) {
+  t = Math.floor(t);
+  const h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), s = t % 60;
+  return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(s).padStart(2, "0");
+}
+
+// last cue whose start <= t, or -1
+function cueIndexAt(cues, t) {
+  let lo = 0, hi = cues.length - 1, ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (cues[mid].start <= t) { ans = mid; lo = mid + 1; } else hi = mid - 1;
+  }
+  return ans;
+}
+
+// ---------- subtitles carried inside the link (#s=...) ----------
+async function pipe(bytes, stream) {
+  return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer());
+}
+async function packCues(cues) {
+  const json = JSON.stringify(cues.map(c => [Math.round(c.start * 100), Math.round(c.end * 100), c.text]));
+  const z = await pipe(new TextEncoder().encode(json), new CompressionStream("deflate-raw"));
+  let bin = ""; for (const b of z) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+async function unpackCues(s) {
+  const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/"));
+  const z = Uint8Array.from(bin, ch => ch.charCodeAt(0));
+  const arr = JSON.parse(new TextDecoder().decode(await pipe(z, new DecompressionStream("deflate-raw"))));
+  return arr.filter(a => Array.isArray(a) && a.length === 3)
+            .map(a => ({ start: Number(a[0]) / 100, end: Number(a[1]) / 100, text: String(a[2]) }))
+            .filter(c => isFinite(c.start) && isFinite(c.end));
+}
+
+// ---------- page ----------
+if (typeof document !== "undefined") (function () {
+  const $ = id => document.getElementById(id);
+  let cues = [], rows = [], player = null, timer = null, lastIdx = -2, lastShown = -2;
+  let videoId = null, namedShare = null, pushed = false, apiReady = null;
+  let holdUntil = 0;   // while the viewer is scrolling the list themselves, don't pull it back
+  for (const ev of ["wheel", "touchstart", "touchmove", "pointerdown", "keydown"])
+    $("list").addEventListener(ev, () => { holdUntil = Date.now() + 5000; }, { passive: true });
+
+  function say(t) { $("msg").textContent = t || ""; }
+
+  function loadApi() {
+    if (apiReady) return apiReady;
+    apiReady = new Promise((resolve, reject) => {
+      window.onYouTubeIframeAPIReady = () => resolve();
+      const s = document.createElement("script");
+      s.src = "https://www.youtube.com/iframe_api";
+      s.onerror = () => { apiReady = null; reject(new Error("Could not load the YouTube player.")); };
+      document.head.appendChild(s);
+    });
+    return apiReady;
+  }
+
+  // YouTube has no "captions off" switch for embeds, so unload its caption module
+  function captionsOff() {
+    try { player.unloadModule("captions"); } catch {}
+    try { player.unloadModule("cc"); } catch {}
+  }
+
+  function buildList() {
+    const list = $("list");
+    list.textContent = "";
+    rows = cues.map(c => {
+      const row = document.createElement("div"); row.className = "cue";
+      const t = document.createElement("span"); t.className = "t"; t.textContent = clock(c.start);
+      const x = document.createElement("span"); x.className = "x"; x.textContent = c.text.replace(/\n(?!- )/g, " ");
+      row.append(t, x);
+      row.addEventListener("click", () => {
+        holdUntil = 0;
+        if (player && player.seekTo) { player.seekTo(c.start, true); if (player.playVideo) player.playVideo(); }
+      });
+      list.appendChild(row);
+      return row;
+    });
+  }
+
+  function tick() {
+    if (!player || typeof player.getCurrentTime !== "function") return;
+    const t = player.getCurrentTime();
+    const i = cueIndexAt(cues, t);
+    const showing = i >= 0 && t < cues[i].end ? i : -1;
+    if (showing !== lastShown) {
+      $("now").textContent = showing >= 0 ? cues[showing].text : "";
+      lastShown = showing;
+    }
+    if (i !== lastIdx) {
+      if (lastIdx >= 0 && rows[lastIdx]) rows[lastIdx].classList.remove("on");
+      if (i >= 0) {
+        const list = $("list"), r = rows[i];
+        r.classList.add("on");
+        if (Date.now() > holdUntil) list.scrollTop = r.offsetTop - list.offsetTop - list.clientHeight / 2 + r.clientHeight / 2;
+      }
+      lastIdx = i;
+    }
+  }
+
+  async function start(id, subCues, opts) {
+    cues = subCues; videoId = id; namedShare = (opts && opts.shareUrl) || null;
+    lastIdx = -2; lastShown = -2;
+    $("now").textContent = "";
+    buildList();
+    await loadApi();
+    $("setup").hidden = true; $("stage").hidden = false;
+    $("share").hidden = !namedShare && typeof CompressionStream === "undefined";
+    if (opts && opts.push) { history.pushState({ playing: true }, ""); pushed = true; }
+    if (player && player.loadVideoById) player.cueVideoById(id);
+    else player = new YT.Player("player", {
+      videoId: id,
+      // fs:0 because YouTube's own full screen would cover our subtitles; the page has its own button
+      playerVars: { playsinline: 1, rel: 0, fs: 0, cc_load_policy: 0, iv_load_policy: 3 },
+      events: { onReady: captionsOff, onApiChange: captionsOff, onStateChange: e => { if (e.data === 1) captionsOff(); } }
+    });
+    clearInterval(timer);
+    timer = setInterval(tick, 200);
+  }
+
+  // Going to the form only pauses; the video and subtitles stay loaded so it can be resumed.
+  let wasPlaying = false;
+  function showForm() {
+    if ($("stage").hidden) return;
+    clearInterval(timer); timer = null;
+    try {
+      const st = player.getPlayerState();
+      wasPlaying = st === 1 || st === 3;
+      player.pauseVideo();
+    } catch { wasPlaying = false; }
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    $("stage").hidden = true; $("setup").hidden = false;
+    $("resume").hidden = false;
+  }
+  function resume() {
+    if (!videoId || !$("stage").hidden) return;
+    $("setup").hidden = true; $("stage").hidden = false;
+    lastIdx = -2; lastShown = -2; holdUntil = 0;
+    clearInterval(timer); timer = setInterval(tick, 200);
+    try { if (wasPlaying) player.playVideo(); } catch {}
+  }
+
+  window.addEventListener("resize", () => { holdUntil = 0; lastIdx = -2; });
+
+  $("back").addEventListener("click", () => { if (pushed) history.back(); else showForm(); });
+  $("resume").addEventListener("click", () => { history.pushState({ playing: true }, ""); pushed = true; resume(); });
+  // browser Back leaves the player, browser Forward returns to it
+  window.addEventListener("popstate", e => {
+    if (e.state && e.state.playing && videoId) { pushed = true; resume(); }
+    else { pushed = false; showForm(); }
+  });
+
+  $("full").addEventListener("click", async () => {
+    try {
+      if (document.fullscreenElement) return void await document.exitFullscreen();
+      await $("stage").requestFullscreen();
+      if (screen.orientation && screen.orientation.lock) screen.orientation.lock("landscape").catch(() => {});
+    } catch {}
+  });
+
+  $("share").addEventListener("click", async () => {
+    let link = namedShare;
+    if (!link) {
+      const base = location.origin + location.pathname;
+      link = base + "?" + videoId + "#s=" + await packCues(cues);
+    }
+    try { await navigator.clipboard.writeText(link); $("shareTxt").textContent = "Link copied"; }
+    catch { window.prompt("Copy this link:", link); }
+    setTimeout(() => { $("shareTxt").textContent = "Copy share link"; }, 2500);
+  });
+
+  $("go").addEventListener("click", async () => {
+    say("");
+    const id = ytId($("url").value);
+    if (!id) return say("That doesn't look like a YouTube link.");
+    const f = $("file").files[0];
+    if (!f) return say("Choose a subtitle file.");
+    const parsed = parseSubs(await f.text());
+    if (!parsed.length) return say("No subtitles found in that file.");
+    try { await start(id, parsed, { push: true }); } catch (e) { say(e.message); }
+  });
+
+  // Opened from a shared link:
+  //   ?<video id>#s=<subtitles packed into the link>
+  //   ?<video id>&sub=<name of a file in subs/, or the URL of a subtitle file>
+  // (?v=<video id or YouTube link> works too)
+  (async function fromLink() {
+    const params = new URLSearchParams(location.search);
+    const bare = /^\?([\w-]{11})(?:&|$)/.exec(location.search);
+    const v = bare ? bare[1] : params.get("v"), sub = params.get("sub");
+    const packed = location.hash.startsWith("#s=") ? location.hash.slice(3) : null;
+    if (v) $("url").value = /^[\w-]{11}$/.test(v) ? "https://youtu.be/" + v : v;
+    if (!v || (!sub && !packed)) return;
+    const id = ytId(v);
+    if (!id) return say("The link has a bad video id.");
+    try {
+      let parsed;
+      if (packed) parsed = await unpackCues(packed);
+      else {
+        const url = /^[\w.-]+$/.test(sub) ? "subs/" + sub + (/\.(srt|vtt)$/i.test(sub) ? "" : ".srt") : sub;
+        const res = await fetch(url);
+        if (!res.ok) throw new Error("Subtitle file not found (" + res.status + ").");
+        parsed = parseSubs(await res.text());
+      }
+      if (!parsed.length) throw new Error("No subtitles found in the link.");
+      await start(id, parsed, { shareUrl: location.href });
+    } catch (e) { say(e.message || "Could not load the subtitles."); }
+  })();
+})();
+
+if (typeof module !== "undefined") module.exports = { parseSubs, ytId, cueIndexAt, clock, parseTime, packCues, unpackCues };
+</script>
+</body>
+</html>
