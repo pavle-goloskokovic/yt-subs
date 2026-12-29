@@ -170,6 +170,32 @@ if (typeof document !== "undefined") (function () {
 
   function say(t) { $("msg").textContent = t || ""; }
 
+  // ---------- remembered in this browser only, so a refresh or a later visit can pick up where it stopped ----------
+  const K_LAST = "yt-subs:last", K_TIME = "yt-subs:time", K_OPEN = "yt-subs:open";
+  let pending = null;   // remembered video that has not been loaded into the player yet
+  let startAt = 0;      // position to show and start from until playback actually begins
+  let saveTick = 0;
+  function remember(id, subCues) {
+    try { localStorage.setItem(K_LAST, JSON.stringify({ id, cues: subCues.map(c => [c.start, c.end, c.text]) })); } catch {}
+  }
+  function rememberTime(t) { try { localStorage.setItem(K_TIME, JSON.stringify({ id: videoId, t })); } catch {} }
+  function recall() {
+    try {
+      const d = JSON.parse(localStorage.getItem(K_LAST));
+      if (!d || !ytId(d.id) || !Array.isArray(d.cues) || !d.cues.length) return null;
+      const tt = JSON.parse(localStorage.getItem(K_TIME) || "null");
+      return { id: d.id, cues: d.cues.map(a => ({ start: +a[0], end: +a[1], text: String(a[2]) })),
+               t: tt && tt.id === d.id && tt.t > 0 ? tt.t : 0 };
+    } catch { return null; }
+  }
+  // per tab: was the player (not the form) on screen? decides what a refresh reopens
+  function markOpen(on) { try { on ? sessionStorage.setItem(K_OPEN, "1") : sessionStorage.removeItem(K_OPEN); } catch {} }
+  function wasOpen() { try { return sessionStorage.getItem(K_OPEN) === "1"; } catch { return false; } }
+  function playerStarted() {
+    try { const st = player.getPlayerState(); return st === 1 || st === 2 || st === 3; } catch { return false; }
+  }
+  window.addEventListener("pagehide", () => { if (playerStarted()) rememberTime(player.getCurrentTime()); });
+
   function loadApi() {
     if (apiReady) return apiReady;
     apiReady = new Promise((resolve, reject) => {
@@ -198,7 +224,10 @@ if (typeof document !== "undefined") (function () {
       row.append(t, x);
       row.addEventListener("click", () => {
         holdUntil = 0;
-        if (player && player.seekTo) { player.seekTo(c.start, true); if (player.playVideo) player.playVideo(); }
+        if (!player || !player.seekTo) return;
+        if (playerStarted()) { player.seekTo(c.start, true); player.playVideo(); }
+        // before the first play a plain seek may not take, so load the video at that position instead
+        else { startAt = c.start; lastIdx = -2; player.loadVideoById({ videoId, startSeconds: c.start }); }
       });
       list.appendChild(row);
       return row;
@@ -207,7 +236,10 @@ if (typeof document !== "undefined") (function () {
 
   function tick() {
     if (!player || typeof player.getCurrentTime !== "function") return;
-    const t = player.getCurrentTime();
+    const started = playerStarted();
+    if (started) startAt = 0;
+    const t = startAt || player.getCurrentTime();
+    if (started && ++saveTick >= 10) { saveTick = 0; rememberTime(t); }
     const i = cueIndexAt(cues, t);
     const showing = i >= 0 && t < cues[i].end ? i : -1;
     if (showing !== lastShown) {
@@ -227,20 +259,27 @@ if (typeof document !== "undefined") (function () {
 
   async function start(id, subCues, opts) {
     cues = subCues; videoId = id; namedShare = (opts && opts.shareUrl) || null;
+    pending = null; startAt = (opts && opts.at) || 0;
+    remember(id, cues); if (!startAt) rememberTime(0);
     lastIdx = -2; lastShown = -2;
     $("now").textContent = "";
     buildList();
     await loadApi();
-    $("setup").hidden = true; $("stage").hidden = false;
+    $("setup").hidden = true; $("stage").hidden = false; markOpen(true);
     $("share").hidden = !namedShare && typeof CompressionStream === "undefined";
     if (opts && opts.push) { history.pushState({ playing: true }, ""); pushed = true; }
-    if (player && player.loadVideoById) player.cueVideoById(id);
-    else player = new YT.Player("player", {
-      videoId: id,
+    if (player && player.loadVideoById) player.cueVideoById({ videoId: id, startSeconds: startAt });
+    else {
       // fs:0 because YouTube's own full screen would cover our subtitles; the page has its own button
-      playerVars: { playsinline: 1, rel: 0, fs: 0, cc_load_policy: 0, iv_load_policy: 3 },
-      events: { onReady: captionsOff, onApiChange: captionsOff, onStateChange: e => { if (e.data === 1) captionsOff(); } }
-    });
+      const vars = { playsinline: 1, rel: 0, fs: 0, cc_load_policy: 0, iv_load_policy: 3 };
+      if (startAt >= 1) vars.start = Math.floor(startAt);
+      player = new YT.Player("player", {
+      videoId: id,
+      playerVars: vars,
+      events: { onReady: captionsOff, onApiChange: captionsOff,
+                onStateChange: e => { if (e.data === 1) captionsOff(); if (e.data === 0) rememberTime(0); } }
+      });
+    }
     clearInterval(timer);
     timer = setInterval(tick, 200);
   }
@@ -256,12 +295,14 @@ if (typeof document !== "undefined") (function () {
       player.pauseVideo();
     } catch { wasPlaying = false; }
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-    $("stage").hidden = true; $("setup").hidden = false;
+    $("stage").hidden = true; $("setup").hidden = false; markOpen(false);
     $("resume").hidden = false;
   }
   function resume() {
-    if (!videoId || !$("stage").hidden) return;
-    $("setup").hidden = true; $("stage").hidden = false;
+    if (!$("stage").hidden) return;
+    if (pending) { const p = pending; start(p.id, p.cues, { at: p.t }).catch(e => say(e.message)); return; }
+    if (!videoId) return;
+    $("setup").hidden = true; $("stage").hidden = false; markOpen(true);
     lastIdx = -2; lastShown = -2; holdUntil = 0;
     clearInterval(timer); timer = setInterval(tick, 200);
     try { if (wasPlaying) player.playVideo(); } catch {}
@@ -273,7 +314,7 @@ if (typeof document !== "undefined") (function () {
   $("resume").addEventListener("click", () => { history.pushState({ playing: true }, ""); pushed = true; resume(); });
   // browser Back leaves the player, browser Forward returns to it
   window.addEventListener("popstate", e => {
-    if (e.state && e.state.playing && videoId) { pushed = true; resume(); }
+    if (e.state && e.state.playing && (videoId || pending)) { pushed = true; resume(); }
     else { pushed = false; showForm(); }
   });
 
@@ -317,7 +358,17 @@ if (typeof document !== "undefined") (function () {
     const v = bare ? bare[1] : params.get("v"), sub = params.get("sub");
     const packed = location.hash.startsWith("#s=") ? location.hash.slice(3) : null;
     if (v) $("url").value = /^[\w-]{11}$/.test(v) ? "https://youtu.be/" + v : v;
-    if (!v || (!sub && !packed)) return;
+    const saved = recall();
+    if (!v || (!sub && !packed)) {
+      // no subtitles in the address: offer what was playing last, or reopen it straight away after a refresh
+      if (saved && (!v || ytId(v) === saved.id)) {
+        pending = saved;
+        $("resume").hidden = false;
+        if (!v) $("url").value = "https://youtu.be/" + saved.id;
+        if (wasOpen()) { pushed = !!(history.state && history.state.playing); resume(); }
+      }
+      return;
+    }
     const id = ytId(v);
     if (!id) return say("The link has a bad video id.");
     try {
@@ -330,7 +381,7 @@ if (typeof document !== "undefined") (function () {
         parsed = parseSubs(await res.text());
       }
       if (!parsed.length) throw new Error("No subtitles found in the link.");
-      await start(id, parsed, { shareUrl: location.href });
+      await start(id, parsed, { shareUrl: location.href, at: saved && saved.id === id ? saved.t : 0 });
     } catch (e) { say(e.message || "Could not load the subtitles."); }
   })();
 })();
